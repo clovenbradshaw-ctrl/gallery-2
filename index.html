@@ -778,7 +778,7 @@
         <div id="admin-section" style="display: none;">
             <div class="airtable-config">
                 <h3 style="margin-top: 0; color: #667eea; font-size: 1em;">Gallery Sync</h3>
-                <button onclick="saveAirtableConfig()">Reload Artworks from Gallery</button>
+                <button onclick="reloadActivityStoreArtworks()">Reload Artworks from Activity Store</button>
                 <div id="sync-status" class="sync-status"></div>
             </div>
 
@@ -979,9 +979,10 @@
 
         const wallSpotPosition = (x, z) => new THREE.Vector3(x, DEFAULT_EYE_LEVEL_METERS, z);
         
-        const WEBHOOK_URL = 'https://n8n.intelechia.com/webhook/gallery';
-        const CREATE_WEBHOOK_URL = 'https://n8n.intelechia.com/webhook/create-gallery';
-        const EDIT_WEBHOOK_URL = 'https://n8n.intelechia.com/webhook/edit-gallery';
+        const ACTIVITY_STORE_URL = 'https://xvkq-pq7i-idtl.n7d.xano.io/api:gx-QnxD1/art_gallery';
+        const DEFAULT_ACTIVITY_FRAME = 'art_gallery';
+        const DEFAULT_ACTIVITY_SCALE = 'artwork';
+        const DEFAULT_ACTIVITY_ACTOR = 'vr-gallery-ui';
 
         const ROOMS = {
             'main-gallery': {
@@ -1461,7 +1462,7 @@
             }
 
             if (!options.skipArtReload) {
-                loadArtworksFromAirtable();
+                loadArtworksFromActivityStore();
             }
 
             if (!options.fromURL) {
@@ -2227,35 +2228,26 @@
             
             document.getElementById('admin-section').style.display = 'block';
             document.getElementById('public-section').style.display = 'none';
-            loadArtworksFromAirtable();
+            loadArtworksFromActivityStore();
         }
         
-        async function loadArtworksFromAirtable() {
+        async function loadArtworksFromActivityStore() {
             try {
                 const activeGallery = getActiveGallery();
                 const galleryFilterId = activeGallery?.id || null;
 
-                const response = await fetch(WEBHOOK_URL);
-                if (!response.ok) {
-                    throw new Error(`Failed to fetch artworks: ${response.status}`);
+                const statusElement = document.getElementById('sync-status');
+                if (statusElement) {
+                    statusElement.textContent = '⏳ Loading artworks from activity store...';
+                    statusElement.style.color = '#667eea';
                 }
-                
-                const data = await response.json();
-                console.log('Loaded data from webhook:', data);
-                
-                // Filter for ONLY artwork records (have Title, Artist, Type, and Art fields)
-                const artworkRecords = data.filter(record => 
-                    record.Title && 
-                    record.Artist && 
-                    record.Type && 
-                    record.Art && 
-                    record.Art.length > 0 &&
-                    !record['Location ID'] && // Exclude location records
-                    !record['Exhibition ID'] // Exclude exhibition records
-                );
 
-                console.log('Filtered artwork records:', artworkRecords);
-                
+                const events = await fetchActivityEvents();
+                console.log('Loaded events from activity store:', events);
+
+                const artworkRecords = materializeArtworksFromEvents(events, galleryFilterId);
+                console.log('Materialized artwork records:', artworkRecords);
+
                 roomManager.pendingArtworks = {};
 
                 const loadPromises = [];
@@ -2263,43 +2255,50 @@
                 let eligibleCount = 0;
 
                 for (const record of artworkRecords) {
-                    if (!record['Currently Placed']) {
-                        console.log(`Skipping ${record.Title} - not currently placed`);
+                    const recordTitle = record.Title || record.title;
+                    const recordArtist = record.Artist || record.artist;
+                    const recordDescription = record.Description || record.description;
+                    const recordType = record.Type || record.type;
+                    const currentlyPlaced = record['Currently Placed'] ?? record.currentlyPlaced ?? true;
+
+                    if (!currentlyPlaced) {
+                        console.log(`Skipping ${recordTitle || record.activityId} - not currently placed`);
                         continue;
                     }
 
-                    const artFile = record.Art[0];
-                    if (!artFile || !artFile.url) {
-                        console.warn(`No art file for ${record.Title}`);
+                    const artFile = (Array.isArray(record.Art) ? record.Art[0] : null) || record.artFile || record.art || null;
+                    const artUrl = artFile?.url || artFile?.imageUrl || record.imageUrl || record.url;
+                    if (!artUrl) {
+                        console.warn(`No art file for ${recordTitle || record.activityId}`);
                         continue;
                     }
 
-                    const recordGalleryId = record['Gallery ID'] || record['Gallery'] || record['GalleryId'];
+                    const recordGalleryId = record['Gallery ID'] || record['Gallery'] || record['GalleryId'] || record.galleryId;
                     if (galleryFilterId && recordGalleryId && recordGalleryId !== galleryFilterId) {
-                        console.log(`Skipping ${record.Title} - belongs to ${recordGalleryId}`);
+                        console.log(`Skipping ${recordTitle || record.activityId} - belongs to ${recordGalleryId}`);
                         continue;
                     }
 
                     const locationName = extractLocationValue(
-                        record['Location Name'] ?? record['Location'] ?? record.Location
+                        record['Location Name'] ?? record['Location'] ?? record.Location ?? record.locationName ?? record.location
                     );
 
                     const parsedLocation = parseLocationData(locationName);
                     if (!parsedLocation.locationId) {
-                        console.warn(`Could not map location for ${record.Title}:`, locationName);
+                        console.warn(`Could not map location for ${recordTitle || record.activityId}:`, locationName);
                         continue;
                     }
 
                     const metadata = {
-                        title: record.Title || '',
-                        artist: record.Artist || '',
-                        description: record.Description || ''
+                        title: recordTitle || '',
+                        artist: recordArtist || '',
+                        description: recordDescription || ''
                     };
 
-                    const heightInches = record['Height (inches)'] || 36;
+                    const heightInches = record['Height (inches)'] || record.heightInches || ((record.heightFeet || record['Height (feet)']) ? (record.heightFeet || record['Height (feet)']) * 12 : 36);
                     const heightMeters = heightInches * 0.0254;
 
-                    if (record.Type === 'Image') {
+                    if (recordType === 'Image') {
                         eligibleCount++;
                         loadPromises.push(
                             roomManager.addArtwork({
@@ -2307,32 +2306,36 @@
                                 locationId: parsedLocation.locationId,
                                 spotId: parsedLocation.spotId,
                                 metadata,
-                                url: artFile.url,
+                                url: artUrl,
                                 heightMeters,
-                                airtableId: record.id
+                                airtableId: record.activityId || record.id || record['Artwork ID']
                             })
                         );
                     } else {
-                        console.warn(`Unsupported artwork type for ${record.Title}:`, record.Type);
+                        console.warn(`Unsupported artwork type for ${recordTitle || record.activityId}:`, recordType);
                     }
                 }
 
                 await Promise.all(loadPromises);
 
                 const placedCount = loadPromises.length;
-                const statusElement = document.getElementById('sync-status');
 
-                if (placedCount > 0) {
-                    statusElement.textContent = `✓ Loaded ${placedCount} artwork${placedCount !== 1 ? 's' : ''} for this gallery (${eligibleCount}/${totalRecords} eligible)`;
-                    statusElement.style.color = '#4ade80';
-                } else {
-                    statusElement.textContent = `ℹ️ No artworks available to display for this gallery (${eligibleCount}/${totalRecords} eligible)`;
-                    statusElement.style.color = '#fbbf24';
+                if (statusElement) {
+                    if (placedCount > 0) {
+                        statusElement.textContent = `✓ Loaded ${placedCount} artwork${placedCount !== 1 ? 's' : ''} for this gallery (${eligibleCount}/${totalRecords} eligible)`;
+                        statusElement.style.color = '#4ade80';
+                    } else {
+                        statusElement.textContent = `ℹ️ No artworks available to display for this gallery (${eligibleCount}/${totalRecords} eligible)`;
+                        statusElement.style.color = '#fbbf24';
+                    }
                 }
             } catch (error) {
                 console.error('Failed to load artworks:', error);
-                document.getElementById('sync-status').textContent = '❌ Failed to load artworks';
-                document.getElementById('sync-status').style.color = '#ff6b6b';
+                const statusElement = document.getElementById('sync-status');
+                if (statusElement) {
+                    statusElement.textContent = '❌ Failed to load artworks';
+                    statusElement.style.color = '#ff6b6b';
+                }
             }
         }
         
@@ -2394,13 +2397,145 @@
             return Math.round(value * 100) / 100;
         }
 
-        async function createArtworkInAirtable(artworkData) {
-            console.log('=== CREATE ARTWORK IN AIRTABLE ===');
+        function normalizeActivityEvents(responseData) {
+            if (Array.isArray(responseData)) {
+                return responseData;
+            }
+
+            if (Array.isArray(responseData?.items)) {
+                return responseData.items;
+            }
+
+            return [];
+        }
+
+        function buildActivityEvent({
+            verb,
+            op,
+            objectType = 'artwork',
+            objectId,
+            data,
+            frame = DEFAULT_ACTIVITY_FRAME,
+            scale = DEFAULT_ACTIVITY_SCALE,
+            actorId = DEFAULT_ACTIVITY_ACTOR,
+            published = new Date().toISOString()
+        }) {
+            return {
+                verb,
+                op,
+                frame,
+                scale,
+                published,
+                actor_id: actorId,
+                object_type: objectType,
+                object_id: objectId,
+                data
+            };
+        }
+
+        async function fetchActivityEvents() {
+            const response = await fetch(ACTIVITY_STORE_URL);
+            if (!response.ok) {
+                throw new Error(`Failed to fetch activity events: ${response.status}`);
+            }
+
+            const data = await response.json();
+            return normalizeActivityEvents(data);
+        }
+
+        async function submitActivityEvent(eventPayload) {
+            const response = await fetch(ACTIVITY_STORE_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(eventPayload)
+            });
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                throw new Error(`Failed to submit activity event: ${response.status} - ${errorText}`);
+            }
+
+            return response.json();
+        }
+
+        function materializeArtworksFromEvents(events, galleryFilterId) {
+            const sortedEvents = [...events]
+                .map(event => ({
+                    ...event,
+                    data: event.data || {},
+                    op: event.op || event.data?.op,
+                    object_type: event.object_type || event.data?.object_type || 'artwork',
+                    object_id: event.object_id || event.data?.object_id || event.data?.['Artwork ID'] || event.id,
+                    published: event.published || event.data?.published
+                }))
+                .sort((a, b) => new Date(a.published || 0) - new Date(b.published || 0));
+
+            const state = new Map();
+
+            for (const event of sortedEvents) {
+                if (!event.object_id) continue;
+
+                const key = `${event.object_type}:${event.object_id}`;
+                const current = state.get(key) || {
+                    objectType: event.object_type,
+                    objectId: event.object_id,
+                    data: {},
+                    superpositions: [],
+                    recRules: [],
+                    deleted: false
+                };
+
+                if (event.op === 'REC') {
+                    current.recRules.push(event.data);
+                    state.set(key, current);
+                    continue;
+                }
+
+                if (event.op === 'NUL') {
+                    state.set(key, { ...current, deleted: true });
+                    continue;
+                }
+
+                if (event.op === 'SUP') {
+                    state.set(key, {
+                        ...current,
+                        superpositions: [...current.superpositions, event.data],
+                        deleted: false
+                    });
+                    continue;
+                }
+
+                const mergedData = { ...current.data, ...event.data };
+                state.set(key, { ...current, data: mergedData, deleted: false });
+            }
+
+            const records = Array.from(state.values())
+                .filter(entry => entry.objectType === 'artwork' && !entry.deleted)
+                .filter(entry => {
+                    if (!galleryFilterId) return true;
+                    const galleryId = entry.data['Gallery ID'] || entry.data.galleryId || entry.data.gallery_id;
+                    return !galleryId || galleryId === galleryFilterId;
+                })
+                .map(entry => ({
+                    ...entry.data,
+                    superpositions: entry.superpositions,
+                    recRules: entry.recRules,
+                    activityId: entry.objectId,
+                    airtableId: entry.objectId
+                }));
+
+            return records;
+        }
+
+        async function createArtworkActivity(artworkData) {
+            console.log('=== CREATE ARTWORK ACTIVITY ===');
             console.log('Is Admin?:', isAdmin);
             console.log('Artwork Data:', artworkData);
 
             if (!isAdmin) {
-                console.log('Not admin, skipping Airtable save');
+                console.log('Not admin, skipping activity store save');
                 return null;
             }
 
@@ -2467,37 +2602,25 @@
                 payload['Width (inches)'] = roundedWidthInches;
             }
 
-            console.log('Sending to webhook:', CREATE_WEBHOOK_URL);
-            console.log('Payload:', payload);
-            
+            const activityEvent = buildActivityEvent({
+                verb: 'Create',
+                op: 'INS',
+                objectType: 'artwork',
+                objectId: payload['Artwork ID'],
+                data: payload
+            });
+
             try {
-                const response = await fetch(CREATE_WEBHOOK_URL, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
-                });
-                
-                console.log('Response status:', response.status);
-                console.log('Response OK?:', response.ok);
-                
-                if (!response.ok) {
-                    const errorText = await response.text();
-                    console.error('Error response:', errorText);
-                    throw new Error(`Failed to create artwork: ${response.status} - ${errorText}`);
-                }
-                
-                const result = await response.json();
-                console.log('Artwork created in Airtable:', result);
-                return result.id || null;
+                const result = await submitActivityEvent(activityEvent);
+                console.log('Artwork stored in activity store:', result);
+                return result.id || payload['Artwork ID'] || null;
             } catch (error) {
-                console.error('Failed to create artwork in Airtable:', error);
+                console.error('Failed to create artwork activity:', error);
                 return null;
             }
         }
         
-        async function updateArtworkInAirtable(artworkData) {
+        async function updateArtworkActivity(artworkData) {
             if (!isAdmin) return null;
 
             try {
@@ -2508,6 +2631,10 @@
                     Description: artworkData.description,
                     'Currently Placed': artworkData.currentlyPlaced !== undefined ? artworkData.currentlyPlaced : true
                 };
+
+                if (artworkData.id || artworkData.artworkId) {
+                    payload['Artwork ID'] = artworkData.id || artworkData.artworkId;
+                }
 
                 if (artworkData.heightFeet !== undefined) {
                     const roundedFeet = roundToTwoDecimals(artworkData.heightFeet);
@@ -2529,42 +2656,48 @@
                     payload['Location Name'] = [artworkData.locationName];
                 }
 
-                const response = await fetch(EDIT_WEBHOOK_URL, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
+                const activityEvent = buildActivityEvent({
+                    verb: 'Update',
+                    op: artworkData.op || 'SEG',
+                    objectType: 'artwork',
+                    objectId: payload['Artwork ID'] || artworkData.id,
+                    data: payload
                 });
-                
-                if (!response.ok) {
-                    throw new Error(`Failed to update artwork: ${response.status}`);
-                }
-                
-                return await response.json();
+
+                return await submitActivityEvent(activityEvent);
             } catch (error) {
-                console.error('Failed to update artwork:', error);
+                console.error('Failed to update artwork activity:', error);
                 return null;
             }
         }
-        
-        async function deleteArtworkFromAirtable(airtableId) {
+
+        async function deleteArtworkActivity(airtableId) {
             if (!isAdmin || !airtableId) return;
-            
+
             try {
-                await updateArtworkInAirtable({
-                    id: airtableId,
-                    currentlyPlaced: false
+                const activityEvent = buildActivityEvent({
+                    verb: 'Delete',
+                    op: 'NUL',
+                    objectType: 'artwork',
+                    objectId: airtableId,
+                    data: {
+                        id: airtableId,
+                        'Artwork ID': airtableId,
+                        currentlyPlaced: false,
+                        'Currently Placed': false
+                    }
                 });
+
+                await submitActivityEvent(activityEvent);
             } catch (error) {
-                console.error('Failed to delete from Airtable:', error);
+                console.error('Failed to delete from activity store:', error);
             }
         }
-        
-        function saveAirtableConfig() {
-            document.getElementById('sync-status').textContent = '⏳ Loading artworks from webhook...';
+
+        function reloadActivityStoreArtworks() {
+            document.getElementById('sync-status').textContent = '⏳ Loading artworks from activity store...';
             document.getElementById('sync-status').style.color = '#667eea';
-            loadArtworksFromAirtable();
+            loadArtworksFromActivityStore();
         }
         
         function init() {
@@ -2624,7 +2757,7 @@
 
             navigationMapCanvas = createNavigationMap();
 
-            loadArtworksFromAirtable();
+            loadArtworksFromActivityStore();
 
             animate();
         }
@@ -3360,12 +3493,12 @@
 
                         let airtableId = null;
                         if (isAdmin) {
-                            console.log('Admin mode - saving to Airtable...');
-                            // Send to Airtable
+                            console.log('Admin mode - saving to activity store...');
+                            // Send to activity store
                             const locationName = mapLocationIdToName(locationId);
                             console.log('Mapped location name:', locationName);
 
-                            airtableId = await createArtworkInAirtable({
+                            airtableId = await createArtworkActivity({
                                 title: metadata.title,
                                 artist: metadata.artist,
                                 description: metadata.description,
@@ -3378,9 +3511,9 @@
                                 originalFileName: fileName
                             });
 
-                            console.log('Returned Airtable ID:', airtableId);
+                            console.log('Returned activity ID:', airtableId);
                         } else {
-                            console.log('Public mode - not saving to Airtable');
+                            console.log('Public mode - not saving to activity store');
                         }
 
                         createArtworkMesh(texture, fileName, wallSpot,
@@ -3601,11 +3734,11 @@
             // Show sync status
             if (isAdmin && status.includes('Placed')) {
                 const syncStatus = document.getElementById('sync-status');
-                syncStatus.textContent = '⏳ Saving to Airtable...';
+                syncStatus.textContent = '⏳ Saving to activity store...';
                 syncStatus.style.color = '#667eea';
-                
+
                 setTimeout(() => {
-                    syncStatus.textContent = '✓ Saved to Airtable';
+                    syncStatus.textContent = '✓ Saved to activity store';
                     syncStatus.style.color = '#4ade80';
                 }, 2000);
             }
@@ -3720,7 +3853,7 @@
                 
                 if (artworkGroup.userData.spotId) {
                     if (isAdmin && artworkGroup.userData.airtableId) {
-                        deleteArtworkFromAirtable(artworkGroup.userData.airtableId);
+                        deleteArtworkActivity(artworkGroup.userData.airtableId);
                     }
                     
                     const wallSpot = wallSpots.find(s => s.userData.id === artworkGroup.userData.spotId);
@@ -3833,7 +3966,7 @@
             const heightFeet = heightInches / 12;
             
             if (currentEditingArtwork.userData.airtableId) {
-                await updateArtworkInAirtable({
+                await updateArtworkActivity({
                     id: currentEditingArtwork.userData.airtableId,
                     title: newMetadata.title,
                     artist: newMetadata.artist,
